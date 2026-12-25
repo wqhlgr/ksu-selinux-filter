@@ -1,0 +1,2 @@
+obj-m += selinux_filter.o
+ccflags-y += -D__KERNEL_STD_BUILD__ -O2 -Wall -Wno-unused-but-set-variable
