@@ -3,7 +3,7 @@ MODDIR="${0%/*}"
 PROP="$MODDIR/module.prop"
 MODNAME="selinux_filter"
 KVER="$(uname -r)"
-BASE_DESC="无锁原生透传 SELinux 过滤（by wqhlgr）：覆盖 sel_write_* / setprocattr / setselfattr / setxattr，不钩 status、不伪造策略树，已自动关闭内置 feature 4。"
+BASE_DESC="无锁原生透传 SELinux 过滤（by wqhlgr）：10 路探针覆盖 sel_write_* / setprocattr / setselfattr / setxattr / status App 视图隔离与脏策略位掩码，已自动关闭内置 feature 4。"
 
 update_desc() {
   [ -f "$PROP" ] || return 0

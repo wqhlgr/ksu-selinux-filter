@@ -1,7 +1,7 @@
 #!/system/bin/sh
 SKIPUNZIP=0
 
-ui_print "- Installing KSU SELinux Oracle Filter v1.2.0 (by wqhlgr)"
+ui_print "- Installing KSU SELinux Oracle Filter v1.3.0 (by wqhlgr)"
 
 ARCH_ABI="$(getprop ro.product.cpu.abi)"
 KVER="$(uname -r)"

@@ -1,6 +1,6 @@
 id=ksu_selinux_filter
 name=KSU SELinux Oracle Filter
-version=v1.2.0
-versionCode=120
+version=v1.3.0
+versionCode=130
 author=wqhlgr
-description=面向官方 KernelSU 及衍生分支（如 FinaSU）的无锁原生透传 SELinux 上下文过滤模块（多 GKI KMI 自动适配）。通过 kprobe 仅对应用进程过滤 sel_write_{context,access,create,relabel,user,member}、selinux_setprocattr、selinux_setselfattr 与 selinux_inode_setxattr 中的敏感上下文，不钩 status、不伪造策略树，自动关闭冲突的内置 selinux_hide（feature 4），支持随时安装卸载与热开关。
+description=面向官方 KernelSU 及衍生分支（如 FinaSU）的无锁原生透传 SELinux 过滤模块（多 GKI KMI 自动适配）。通过 10 路 kprobe/kretprobe 仅对应用进程净化 19 项敏感类型、掩码 5 条原生脏策略位，并提供无锁只读初始状态页与 seqno 同步，不改内核全局策略、自动关闭冲突的内置 selinux_hide（feature 4），支持随时安装卸载与热开关。
