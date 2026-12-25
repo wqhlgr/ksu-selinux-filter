@@ -23,9 +23,6 @@
 
 本仓库内置 `.github/workflows/build-release.yml`，直接复用 KernelSU 官方同款 `ghcr.io/ylarod/ddk-min` 轻量容器矩阵：
 
-1. 将本目录推送到任意 GitHub 仓库；
-2. 打开仓库 **Actions -> Build Universal GKI Module -> Run workflow**（或推送 `v*` 标签自动发布 Release）；
-3. 约 2~3 分钟即可自动编译全部 9 个 GKI KMI 的 `.ko` 并打成一个通刷包 `ksu-selinux-filter-v1.2.0-universal.zip`（总大小约 50~60 KB）。
 
 ## 本地单版本编译
 
