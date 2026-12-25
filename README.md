@@ -40,5 +40,6 @@
 
 ## 致谢与协议
 
+- 感谢 [Lun-OS](https://github.com/Lun-OS) 的启发与相关工作支持。
 - 多版本 GKI 云编译环境基于 [Ylarod/ddk](https://github.com/Ylarod/ddk)（`ghcr.io/ylarod/ddk-min`）。
 - 本项目采用 [GPL-2.0](LICENSE) 开源协议。
