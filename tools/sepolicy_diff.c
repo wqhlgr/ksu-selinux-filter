@@ -637,7 +637,10 @@ static int run_binary_diff(const char *stock_path, const char *live_path)
     if (parse_policy_header_and_syms(lbuf, llen_b, &lpol) != 0)
         return -1;
 
-    out_str("CLEAR\n");
+    /* Exact binary diff mode: clear baseline so stock-present types (e.g. OEM stock `su`)
+     * are not falsely turned into -EINVAL; only truly added types (T_live - T_stock) and
+     * added stock->stock allow bits (AVTAB_live - AVTAB_stock) are filtered. */
+    out_str("CLEAR_ALL\n");
 
     /* 1. Map live type ID -> stock type ID (0 means ADDED custom type!) */
     u32 *l2s_type = (u32 *)xalloc((lpol.max_type + 2U) * sizeof(u32));

@@ -309,7 +309,6 @@ static void sf_seed_baseline_types(struct sf_rule_table *tbl)
     sf_table_add_type(tbl, "apatch_file", 11);
     sf_table_add_type(tbl, "apatch",      6);
     sf_table_add_type(tbl, "su_file",     7);
-    sf_table_add_type(tbl, "su",          2);
 }
 
 static void sf_seed_boot_defaults(struct sf_rule_table *tbl)
