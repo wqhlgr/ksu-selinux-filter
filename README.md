@@ -1,17 +1,18 @@
 # KSU SELinux Oracle Filter (`ksu_selinux_filter`)
 
 - **作者 / Author**: `wqhlgr`
-- **版本 / Version**: `v2.0.2` (`versionCode=202`)
+- **版本 / Version**: `v2.0.3` (`versionCode=203`)
 - **适用环境**: 官方 KernelSU 及衍生分支（如 FinaSU），支持 Android 12~17 全系列 GKI KMI 自动匹配加载（arm64-v8a）
 
 ## 模块简介
 
 面向官方 KernelSU 的**无锁原生透传 + 动态策略差异驱动** SELinux 过滤模块，以独立内核模块（LKM）+ 9 KB 静态差异引擎形式运行，无需人工预设黑名单，支持随时安装、卸载及 KernelSU Manager Action 一键热开关：
 
-1. **零预设自动策略差异引擎（`bin/sepolicy-diff`，v2.0.0 新增）**：
-   - 开机 `post-fs-data.sh` 与 `service.sh` 阶段自动对比系统只读分区出厂二进制策略（`/{odm,vendor,system}/etc/selinux/precompiled_sepolicy`，无则自动回退扫描 `/data/adb/modules/*/sepolicy.rule`）与内核实时 `/sys/fs/selinux/policy`；
+1. **零预设自动策略差异引擎（`bin/sepolicy-diff`，v2.0.0 新增，v2.0.3 加固）**：
+   - 开机 `post-fs-data.sh` 与 `service.sh` 阶段自动对比系统只读分区出厂二进制策略（`/{odm,vendor,system,system_ext,product}/etc/selinux/precompiled_sepolicy` 及 `/sepolicy`，无则自动回退扫描 `/data/adb/modules/*/sepolicy.rule` 并保底保留 `system_server execmem` 脏边遮罩）与内核实时 `/sys/fs/selinux/policy`；
+   - `service.sh` 在 `late_start` 立即同步后，后台等待 `sys.boot_completed=1` 并延迟二次复扫（+3s / +10s 后自然退出，无常驻进程），兜住晚注入策略的 Zygisk / LSPosed 模块；
    - **自动提取全部新增自定义类型**（`T_live - T_stock`）：使用 `CLEAR_ALL` 精确差异模式，仅屏蔽确实不存在于出厂策略的新增类型（无论 KernelSU、Magisk、APatch、任意 LSPosed / Zygisk / 第三方魔改模块），保留 OEM 原厂自带类型（如部分 ROM 出厂内置的 `su`），避免误返 `-EINVAL` 触发检测器 oracle 不可信判定（`ACCESS_UNAVAILABLE`），同时仍通过脏边规则过滤针对原生类型的全部新增权限（如 `zygote -> su`）；
-   - **自动提取全部原生类型间新增脏规则**（`AVTAB_live - AVTAB_stock`）：自动精确计算出每个模块对原生类型（如 `system_server`、`zygote`、`artd`、`installd`、`apk_data_file` 等）新增的权限位掩码；
+   - **自动提取全部原生类型间新增脏规则**（`AVTAB_live - AVTAB_stock` + `type_attr_map` 等效展开）：支持 ver 20~34（含 ver 33 压缩 filename_trans），自动展开通过 attribute 或 `typeattribute` 授权的新增权限位并消除原厂属性授权导致的误报，内核规则表扩容至 256 类型 / 512 边，且关键检测域（`system_server`、`zygote`、`shell`、`su` 等）优先排序防止被截断；
    - 通过 root 只读/只写接口 `/sys/module/selinux_filter/parameters/rules`（`0600`）双缓冲原子切换进内核，热路径 100% 无锁零等待，支持随时在线重算同步而无需卸载 `.ko`。
 2. **10 路无锁原生透传探针（仅对普通应用 UID `uid % 100000 >= 10000` 生效）**：
    - `sel_write_context` / `sel_write_create` / `sel_write_relabel` / `sel_write_user` / `sel_write_member`：原地等长替换动态类型表中的所有新增类型并交由原生内核返回 `-EINVAL`；
@@ -35,7 +36,7 @@
 
 ## 安装与使用
 
-- **安装**：在 KernelSU / FinaSU 管理器中直接刷入 `ksu-selinux-filter-v2.0.2-universal.zip`，重启生效，或点击模块卡片 **Action** 即时热加载并同步策略差异。
+- **安装**：在 KernelSU / FinaSU 管理器中直接刷入 `ksu-selinux-filter-v2.0.3-universal.zip`，重启生效，或点击模块卡片 **Action** 即时热加载并同步策略差异。
 - **热开关**：点击 **Action** 在「热卸载 / 热加载并同步」间切换，模块描述栏实时显示匹配的 KMI 及生效的动态规则数量（`types=N edges=M`）。
 - **查看当前动态规则（root）**：`cat /sys/module/selinux_filter/parameters/rules`
 - **手动在线重同步规则（root）**：`/data/adb/modules/ksu_selinux_filter/bin/sepolicy-diff --apply /sys/module/selinux_filter/parameters/rules`

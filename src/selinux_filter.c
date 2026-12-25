@@ -127,8 +127,8 @@ static inline u32 get_current_uid_val(void)
 #endif
 
 /* Dynamic lock-free double-buffered rule tables */
-#define SF_MAX_TYPES 128U
-#define SF_MAX_EDGES 128U
+#define SF_MAX_TYPES 256U
+#define SF_MAX_EDGES 512U
 #define SF_NAME_MAX  64U
 
 struct sf_type_rule {
@@ -311,6 +311,12 @@ static void sf_seed_baseline_types(struct sf_rule_table *tbl)
     sf_table_add_type(tbl, "su_file",     7);
 }
 
+/* Always-on fallback dirty edge preserved even when CLEAR (fallback mode) runs */
+static void sf_seed_fallback_edges(struct sf_rule_table *tbl)
+{
+    sf_table_add_edge(tbl, "system_server", 13, "system_server", 13, 2U, 0x02000000U);
+}
+
 static void sf_seed_boot_defaults(struct sf_rule_table *tbl)
 {
     tbl->type_cnt = 0;
@@ -328,7 +334,7 @@ static void sf_seed_boot_defaults(struct sf_rule_table *tbl)
     sf_table_add_type(tbl, "msd_app",            7);
     sf_table_add_type(tbl, "adbroot",            7);
     sf_table_add_type(tbl, "kp",                 2);
-    sf_table_add_edge(tbl, "system_server", 13, "system_server", 13, 2U, 0x02000000U);
+    sf_seed_fallback_edges(tbl);
     sf_table_add_edge(tbl, "system_server", 13, "apk_data_file", 13, 6U, 0x00004000U);
     sf_table_add_edge(tbl, "zygote",         6, "adb_data_file", 13, 8U, 0x10000000U);
     sf_table_add_edge(tbl, "zygote",         6, "system_lib_file", 15, 6U, 0x00080000U);
@@ -942,6 +948,7 @@ static int sf_rules_set(const char *val, const struct kernel_param *kp)
             stg->type_cnt = 0;
             stg->edge_cnt = 0;
             sf_seed_baseline_types(stg);
+            sf_seed_fallback_edges(stg);
             sf_staging_ready = 1;
         } else if (sf_streq_n(line_start, line_len, "CLEAR_ALL", 9)) {
             stg->type_cnt = 0;
