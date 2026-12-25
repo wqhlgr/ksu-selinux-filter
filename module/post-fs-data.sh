@@ -9,7 +9,7 @@ BASE_DESC="无锁原生透传 SELinux 动态差异过滤（by wqhlgr）：自动
 
 update_desc() {
   [ -f "$PROP" ] || return 0
-  sed -i "s|^description=.*|description=$1|" "$PROP" 2>/dev/null
+  sed -i "s#^description=.*#description=$1#" "$PROP" 2>/dev/null
 }
 
 disable_builtin_selinux_hide() {
@@ -53,7 +53,7 @@ disable_builtin_selinux_hide
 
 if grep -qE "^${MODNAME} " /proc/modules 2>/dev/null; then
   STAT="$(sync_policy_diff)"
-  update_desc "[已生效${STAT:+ | $STAT}] ${BASE_DESC}"
+  update_desc "[已生效${STAT:+ ($STAT)}] ${BASE_DESC}"
   exit 0
 fi
 
@@ -68,7 +68,7 @@ KMI_TAG="$(basename "$KO" .ko)"
 # 优先使用 ksud insmod（自动解析 kallsyms 与自动适配 vermagic，兼容全系列 GKI 小版本），回退原生 insmod
 if ([ -x /data/adb/ksud ] && /data/adb/ksud insmod "$KO" 2>/dev/null) || insmod "$KO" 2>/dev/null; then
   STAT="$(sync_policy_diff)"
-  update_desc "[已生效:${KMI_TAG}${STAT:+ | $STAT}] ${BASE_DESC}"
+  update_desc "[已生效:${KMI_TAG}${STAT:+ ($STAT)}] ${BASE_DESC}"
   exit 0
 fi
 

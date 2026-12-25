@@ -9,7 +9,7 @@ BASE_DESC="无锁原生透传 SELinux 动态差异过滤（by wqhlgr）：自动
 
 update_desc() {
   [ -f "$PROP" ] || return 0
-  sed -i "s|^description=.*|description=$1|" "$PROP" 2>/dev/null
+  sed -i "s#^description=.*#description=$1#" "$PROP" 2>/dev/null
 }
 
 disable_builtin_selinux_hide() {
@@ -68,7 +68,7 @@ else
       STAT="$(head -n 1 "$PARAM" 2>/dev/null)"
     fi
     echo "- Loaded successfully."
-    update_desc "[已生效:${KMI_TAG}${STAT:+ | $STAT}] ${BASE_DESC}"
+    update_desc "[已生效:${KMI_TAG}${STAT:+ ($STAT)}] ${BASE_DESC}"
   else
     echo "! insmod failed. Check dmesg for vermagic/CRC details."
     update_desc "[加载失败:${KMI_TAG}] 请检查 dmesg 输出（uname -r: ${KVER}）"

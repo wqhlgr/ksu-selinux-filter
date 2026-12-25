@@ -15,7 +15,7 @@ if grep -qE "^${MODNAME} " /proc/modules 2>/dev/null && [ -x "$DIFFBIN" ] && [ -
   "$DIFFBIN" --apply "$PARAM" 2>/dev/null || true
   STAT="$(head -n 1 "$PARAM" 2>/dev/null)"
   if [ -n "$STAT" ] && [ -f "$PROP" ]; then
-    sed -i "s|^description=.*|description=[已生效 | ${STAT}] ${BASE_DESC}|" "$PROP" 2>/dev/null || true
+    sed -i "s#^description=.*#description=[已生效 (${STAT})] ${BASE_DESC}#" "$PROP" 2>/dev/null || true
   fi
 fi
 exit 0
