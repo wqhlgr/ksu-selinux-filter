@@ -1,7 +1,7 @@
 # KSU SELinux Oracle Filter (`ksu_selinux_filter`)
 
 - **作者 / Author**: `wqhlgr`
-- **版本 / Version**: `v2.0.1` (`versionCode=201`)
+- **版本 / Version**: `v2.0.2` (`versionCode=202`)
 - **适用环境**: 官方 KernelSU 及衍生分支（如 FinaSU），支持 Android 12~17 全系列 GKI KMI 自动匹配加载（arm64-v8a）
 
 ## 模块简介
@@ -19,7 +19,7 @@
    - `selinux_setprocattr`（覆盖 `/proc/self/attr/{current,exec,fscreate,sockcreate,keycreate}`）；
    - `selinux_inode_setxattr`（校验 `name == "security.selinux"`，自动兼容 Linux 5.10 与 5.15+ 的参数偏移）；
    - `selinux_setselfattr`（覆盖 Linux 6.8+ 的 `lsm_set_self_attr` 系统调用）；
-   - `sel_open_handle_status`（`kretprobe`）：完全放行原生 `sel_open_handle_status`（保留原生 `status_lock`、`wchan` 与全部原生 `read`/`mmap` ABI 校验），仅在返回给 App 时将 `filp->private_data` 指向预分配的只读初始状态页（`version=1, sequence=4, enforcing=1, policyload=1, deny_unknown=1`），完全不动内核全局状态、对 root 与系统守护进程零影响。
+   - `sel_open_handle_status`（`kretprobe`）：完全放行原生 `sel_open_handle_status`（保留原生 `status_lock`、`wchan` 与全部原生 `read`/`mmap` ABI 校验），仅在返回给 App 时将 `filp->private_data` 指向预分配的只读初始状态页（按内核版本精确对齐原厂值：Linux `< 6.10` 为 `sequence=0, policyload=0`，Linux `>= 6.10` 为 `sequence=4, policyload=1`，其余 `version=1, enforcing=1, deny_unknown=1`），完全不动内核全局状态、对 root 与系统守护进程零影响。
 3. **自动解除冲突**：针对内置 PR#4094 `selinux_hide` 的衍生版（如 FinaSU），启动与 Action 加载前自动执行 `/data/adb/ksud feature set 4 0` 关闭冲突特性；纯官方版本自动忽略。
 4. **多 GKI KMI 自动匹配**：按 `uname -r` 自动匹配 `ko/<kmi>.ko`（支持 `android12-5.10` 至 `android17-6.18-kg6` 共 9 个 KMI），优先使用 `ksud insmod` 自动适配小版本 `vermagic`。
 
@@ -35,7 +35,7 @@
 
 ## 安装与使用
 
-- **安装**：在 KernelSU / FinaSU 管理器中直接刷入 `ksu-selinux-filter-v2.0.1-universal.zip`，重启生效，或点击模块卡片 **Action** 即时热加载并同步策略差异。
+- **安装**：在 KernelSU / FinaSU 管理器中直接刷入 `ksu-selinux-filter-v2.0.2-universal.zip`，重启生效，或点击模块卡片 **Action** 即时热加载并同步策略差异。
 - **热开关**：点击 **Action** 在「热卸载 / 热加载并同步」间切换，模块描述栏实时显示匹配的 KMI 及生效的动态规则数量（`types=N edges=M`）。
 - **查看当前动态规则（root）**：`cat /sys/module/selinux_filter/parameters/rules`
 - **手动在线重同步规则（root）**：`/data/adb/modules/ksu_selinux_filter/bin/sepolicy-diff --apply /sys/module/selinux_filter/parameters/rules`

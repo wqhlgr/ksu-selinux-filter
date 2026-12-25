@@ -26,8 +26,8 @@
  *   8.   selinux_inode_setxattr ("security.selinux" xattr, 5.10 & 5.15+ arg-aware)
  *   9.   selinux_setselfattr (lsm_set_self_attr syscall, Linux 6.8+)
  *  10.   sel_open_handle_status (kretprobe: preserves stock status_lock, wchan & mmap ABI,
- *        swaps filp->private_data to a pre-allocated read-only initial status page
- *        version=1, sequence=4, enforcing=1, policyload=1, deny_unknown=1 for app UIDs)
+ *        swaps filp->private_data to a pre-allocated read-only initial status page for app
+ *        UIDs: sequence=0/policyload=0 on Linux < 6.10, sequence=4/policyload=1 on >= 6.10)
  */
 
 #ifdef __KERNEL_STD_BUILD__
@@ -615,7 +615,7 @@ SF_STATIC int sel_access_ret_impl(struct kretprobe_instance *ri, struct pt_regs 
         }
     }
 
-    /* 2. Normalize avd.seqno to 1 for app UIDs to match sf_status_page.policyload */
+    /* 2. Normalize avd.seqno to 1 for app UIDs (stock initial policy seqno on all kernels) */
     if (sf_status_page)
         rv = normalize_access_seqno(buf, rv);
 
@@ -798,6 +798,20 @@ static int sf_status_rp_ok = 0;
 
 #define SF_PROBE_COUNT (sizeof(sf_probes) / sizeof(sf_probes[0]))
 
+/*
+ * Upstream Linux 6.10+ pre-allocates selinux_state.status_page in init_sel_fs()
+ * before initial policy load + setenforce 1 (ending a stock boot at sequence=4,
+ * policyload=1). Linux < 6.10 lazily allocates status_page on first open after
+ * init finishes (ending a stock boot at sequence=0, policyload=0).
+ */
+#if !defined(__KERNEL_STD_BUILD__) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
+#define SF_STOCK_STATUS_SEQ  4U
+#define SF_STOCK_STATUS_LOAD 1U
+#else
+#define SF_STOCK_STATUS_SEQ  0U
+#define SF_STOCK_STATUS_LOAD 0U
+#endif
+
 static void sf_init_status_page(void)
 {
     struct sf_selinux_status *st;
@@ -814,9 +828,9 @@ static void sf_init_status_page(void)
     st = (struct sf_selinux_status *)gki618_page_to_virt(sf_status_page);
 #endif
     st->version      = 1U;
-    st->sequence     = 4U;
+    st->sequence     = SF_STOCK_STATUS_SEQ;
     st->enforcing    = 1U;
-    st->policyload   = 1U;
+    st->policyload   = SF_STOCK_STATUS_LOAD;
     st->deny_unknown = 1U;
 }
 
@@ -987,6 +1001,14 @@ static int sf_rules_get(char *buffer, const struct kernel_param *kp)
                          (unsigned int)tbl->edges[i].tclass,
                          tbl->edges[i].clear_mask);
     }
+    if (len < (int)PAGE_SIZE - 64) {
+        if (sf_status_rp_ok && sf_status_page) {
+            len += scnprintf(buffer + len, PAGE_SIZE - len, "S:ok,seq=%u,load=%u\n",
+                             SF_STOCK_STATUS_SEQ, SF_STOCK_STATUS_LOAD);
+        } else {
+            len += scnprintf(buffer + len, PAGE_SIZE - len, "S:off\n");
+        }
+    }
     return len;
 }
 
@@ -1045,8 +1067,10 @@ static int __init selinux_filter_init(void)
         }
     }
 
-    pr_info("selinux_filter: active (%d/%zu probes, dynamic policy-diff engine ready)\n",
-            active, SF_PROBE_COUNT + 2);
+    pr_info("selinux_filter: active (%d/%zu probes, status=%s seq=%u load=%u)\n",
+            active, SF_PROBE_COUNT + 2,
+            sf_status_rp_ok ? "ok" : "off",
+            SF_STOCK_STATUS_SEQ, SF_STOCK_STATUS_LOAD);
     return 0;
 }
 

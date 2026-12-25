@@ -1,6 +1,6 @@
 id=ksu_selinux_filter
 name=KSU SELinux Oracle Filter
-version=v2.0.1
-versionCode=201
+version=v2.0.2
+versionCode=202
 author=wqhlgr
 description=面向官方 KernelSU 及衍生分支（如 FinaSU）的无锁原生透传 SELinux 动态策略差异过滤模块（多 GKI KMI 自动适配）。开机自动对比出厂 precompiled_sepolicy 与实时 /sys/fs/selinux/policy，零预设提取全部新增类型与原生类型间脏策略边并动态注入内核，配合 10 路无锁 kprobe/kretprobe 与 App 独立只读状态页，不改全局内核状态、自动关闭冲突的 feature 4，支持随时安装卸载与热开关。
