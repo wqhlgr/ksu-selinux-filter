@@ -2,8 +2,10 @@
 MODDIR="${0%/*}"
 PROP="$MODDIR/module.prop"
 MODNAME="selinux_filter"
+PARAM="/sys/module/${MODNAME}/parameters/rules"
+DIFFBIN="$MODDIR/bin/sepolicy-diff"
 KVER="$(uname -r)"
-BASE_DESC="无锁原生透传 SELinux 过滤（by wqhlgr）：10 路探针覆盖 sel_write_* / setprocattr / setselfattr / setxattr / status App 视图隔离与脏策略位掩码，已自动关闭内置 feature 4。"
+BASE_DESC="无锁原生透传 SELinux 动态差异过滤（by wqhlgr）：自动对比出厂与实时策略，10 路探针隔离 App 视图，已自动关闭内置 feature 4。"
 
 update_desc() {
   [ -f "$PROP" ] || return 0
@@ -59,8 +61,14 @@ else
   disable_builtin_selinux_hide
   echo "- Loading ${KO}..."
   if ([ -x /data/adb/ksud ] && /data/adb/ksud insmod "$KO" 2>&1) || insmod "$KO" 2>&1; then
+    echo "- Syncing dynamic SELinux policy diff..."
+    if [ -x "$DIFFBIN" ] && [ -w "$PARAM" ]; then
+      "$DIFFBIN" --apply "$PARAM" 2>&1 || true
+      cat "$PARAM" 2>/dev/null | head -n 20
+      STAT="$(head -n 1 "$PARAM" 2>/dev/null)"
+    fi
     echo "- Loaded successfully."
-    update_desc "[已生效:${KMI_TAG}] ${BASE_DESC}"
+    update_desc "[已生效:${KMI_TAG}${STAT:+ | $STAT}] ${BASE_DESC}"
   else
     echo "! insmod failed. Check dmesg for vermagic/CRC details."
     update_desc "[加载失败:${KMI_TAG}] 请检查 dmesg 输出（uname -r: ${KVER}）"

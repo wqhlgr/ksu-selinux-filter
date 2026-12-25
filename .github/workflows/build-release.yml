@@ -57,9 +57,37 @@ jobs:
           name: ko-${{ matrix.kmi }}
           path: out/ko/${{ matrix.kmi }}.ko
 
+  build-tool:
+    name: Build sepolicy-diff (arm64 static)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install clang & lld
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm
+
+      - name: Compile freestanding arm64 sepolicy-diff
+        run: |
+          mkdir -p out/bin
+          clang --target=aarch64-linux-gnu -fuse-ld=lld -nostdlib -static -Os \
+            -Wall -Wextra -ffreestanding -fno-builtin -fno-stack-protector \
+            tools/sepolicy_diff.c -o out/bin/sepolicy-diff
+          llvm-strip out/bin/sepolicy-diff
+          ls -lh out/bin/sepolicy-diff
+          file out/bin/sepolicy-diff
+
+      - name: Upload sepolicy-diff
+        uses: actions/upload-artifact@v4
+        with:
+          name: tool-sepolicy-diff
+          path: out/bin/sepolicy-diff
+
   package-universal:
     name: Package Universal KernelSU Module ZIP
-    needs: build-ko
+    needs: [ build-ko, build-tool ]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -72,18 +100,25 @@ jobs:
           path: dist_ko
           merge-multiple: true
 
+      - name: Download sepolicy-diff tool
+        uses: actions/download-artifact@v4
+        with:
+          name: tool-sepolicy-diff
+          path: dist_bin
+
       - name: Assemble and zip universal module
         run: |
           set -euo pipefail
           STAGE="$(mktemp -d)"
-          cp module/module.prop module/customize.sh module/post-fs-data.sh module/action.sh module/uninstall.sh "$STAGE/"
+          cp module/module.prop module/customize.sh module/post-fs-data.sh module/service.sh module/action.sh module/uninstall.sh "$STAGE/"
           cp README.md "$STAGE/"
-          mkdir -p "$STAGE/ko"
+          mkdir -p "$STAGE/ko" "$STAGE/bin"
           cp dist_ko/*.ko "$STAGE/ko/"
+          cp dist_bin/sepolicy-diff "$STAGE/bin/sepolicy-diff"
 
-          # Ensure strict Unix LF endings and executable bits on scripts
+          # Ensure strict Unix LF endings and executable bits on scripts & binary
           sed -i 's/\r$//' "$STAGE/module.prop" "$STAGE/README.md" "$STAGE"/*.sh
-          chmod 0755 "$STAGE"/*.sh
+          chmod 0755 "$STAGE"/*.sh "$STAGE/bin/sepolicy-diff"
           chmod 0644 "$STAGE/module.prop" "$STAGE/README.md" "$STAGE"/ko/*.ko
 
           VER="$(grep '^version=' "$STAGE/module.prop" | cut -d= -f2)"

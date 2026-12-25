@@ -1,7 +1,7 @@
 #!/system/bin/sh
 SKIPUNZIP=0
 
-ui_print "- Installing KSU SELinux Oracle Filter v1.3.0 (by wqhlgr)"
+ui_print "- Installing KSU SELinux Oracle Filter v2.0.0 (by wqhlgr)"
 
 ARCH_ABI="$(getprop ro.product.cpu.abi)"
 KVER="$(uname -r)"
@@ -53,7 +53,9 @@ ui_print "- Matched kernel module: $(basename "$MATCHED_KO")"
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
+set_perm "$MODPATH/service.sh" 0 0 0755
 set_perm "$MODPATH/action.sh" 0 0 0755
 set_perm "$MODPATH/uninstall.sh" 0 0 0755
+[ -f "$MODPATH/bin/sepolicy-diff" ] && set_perm "$MODPATH/bin/sepolicy-diff" 0 0 0755
 
-ui_print "- Ready. Reboot to activate, or tap Action in KernelSU Manager to hot-load."
+ui_print "- Dynamic policy-diff engine ready. Reboot to activate, or tap Action to hot-load."

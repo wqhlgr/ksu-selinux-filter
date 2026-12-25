@@ -1,25 +1,27 @@
 # KSU SELinux Oracle Filter (`ksu_selinux_filter`)
 
 - **作者 / Author**: `wqhlgr`
-- **版本 / Version**: `v1.3.0` (`versionCode=130`)
+- **版本 / Version**: `v2.0.0` (`versionCode=200`)
 - **适用环境**: 官方 KernelSU 及衍生分支（如 FinaSU），支持 Android 12~17 全系列 GKI KMI 自动匹配加载（arm64-v8a）
 
 ## 模块简介
 
-面向官方 KernelSU 的无锁原生透传 SELinux 上下文过滤模块，以独立内核模块（LKM）形式运行，支持随时安装、卸载及 KernelSU Manager Action 一键热开关：
+面向官方 KernelSU 的**无锁原生透传 + 动态策略差异驱动** SELinux 过滤模块，以独立内核模块（LKM）+ 9 KB 静态差异引擎形式运行，无需人工预设黑名单，支持随时安装、卸载及 KernelSU Manager Action 一键热开关：
 
-1. **精准过滤、零伪造（10 路探针全覆盖，仅作用于普通应用 UID）**：通过 `kprobe` / `kretprobe` 挂载以下 10 个 SELinux 内核入口，仅对普通应用 UID（`uid % 100000 >= 10000`，含主用户、多用户/工作空间及 `app_zygote`）生效，root 与系统守护进程（`servicemanager`、`system_server`、`init` 等）100% 透传、不改内核全局状态：
-   - `sel_write_context` / `sel_write_create` / `sel_write_relabel` / `sel_write_user` / `sel_write_member`：原地等长替换 19 项敏感自定义类型（`ksu`、`ksu_file`、`magisk`、`magisk_file`、`apatch`、`apatch_file`、`su`、`su_file`、`lsposed_file`、`unshare_lock_file`、`yukizygisk_file`、`zygisk_file`、`xposed_file`、`xposed_data`、`droidspacesd`、`msd_daemon`、`msd_app`、`adbroot`、`kp`）并由原生内核返回 `-EINVAL`；
-   - `sel_write_access`（`kretprobe`）：入口净化 19 项自定义类型；返回时仅针对 5 条常见原生类型脏策略边（`system_server/zygote execmem`、`system_server -> apk_data_file execute`、`zygote -> adb_data_file search`、`zygote -> system_lib_file execmod`）清除对应单个权限位，并将 App 可见的 `avd.seqno` 同步归一化为 `1`；
+1. **零预设自动策略差异引擎（`bin/sepolicy-diff`，v2.0.0 新增）**：
+   - 开机 `post-fs-data.sh` 与 `service.sh` 阶段自动对比系统只读分区出厂二进制策略（`/{odm,vendor,system}/etc/selinux/precompiled_sepolicy`，无则自动回退扫描 `/data/adb/modules/*/sepolicy.rule`）与内核实时 `/sys/fs/selinux/policy`；
+   - **自动提取全部新增自定义类型**（`T_live - T_stock`）：无论 KernelSU、Magisk、APatch、任意 LSPosed / Zygisk / 第三方魔改模块新增了什么专属域或文件类型，均在 ~100 ms 内全部提取并自动生成等长不存在替换词；
+   - **自动提取全部原生类型间新增脏规则**（`AVTAB_live - AVTAB_stock`）：自动精确计算出每个模块对原生类型（如 `system_server`、`zygote`、`artd`、`installd`、`apk_data_file` 等）新增的权限位掩码；
+   - 通过 root 只读/只写接口 `/sys/module/selinux_filter/parameters/rules`（`0600`）双缓冲原子切换进内核，热路径 100% 无锁零等待，支持随时在线重算同步而无需卸载 `.ko`。
+2. **10 路无锁原生透传探针（仅对普通应用 UID `uid % 100000 >= 10000` 生效）**：
+   - `sel_write_context` / `sel_write_create` / `sel_write_relabel` / `sel_write_user` / `sel_write_member`：原地等长替换动态类型表中的所有新增类型并交由原生内核返回 `-EINVAL`；
+   - `sel_write_access`（`kretprobe`）：入口净化新增类型，返回时按动态脏边表清除新增权限位，并将 App 可见的 `avd.seqno` 同步归一化为 `1`；
    - `selinux_setprocattr`（覆盖 `/proc/self/attr/{current,exec,fscreate,sockcreate,keycreate}`）；
    - `selinux_inode_setxattr`（校验 `name == "security.selinux"`，自动兼容 Linux 5.10 与 5.15+ 的参数偏移）；
    - `selinux_setselfattr`（覆盖 Linux 6.8+ 的 `lsm_set_self_attr` 系统调用）；
-   - `sel_open_handle_status`（`kretprobe`）：完全放行原生 `sel_open_handle_status`（保留原生 `status_lock`、`wchan` 与全部原生 `read`/`mmap` ABI 校验），仅在返回给 App 时将 `filp->private_data` 指向模块预分配的只读初始状态页（`version=1, sequence=4, enforcing=1, policyload=1, deny_unknown=1`）。
-2. **原生透传所有侧信道**：
-   - 不替换 `sel_handle_status_ops.open`、不加锁、不伪造策略树；
-   - 非敏感上下文 100% 走原生内核路径，`sidtab_hash_stats`、`avc/cache_stats`、状态页 `mmap` ABI、`status.policyload == access.avd.seqno` 契约及跨 MLS 解析行为全部与原生内核一致。
-3. **自动解除冲突**：针对内置了旧版 PR#4094 `selinux_hide` 的 KSU 衍生版（如 FinaSU），`post-fs-data.sh` 与 `action.sh` 会在加载 `.ko` 前自动执行 `/data/adb/ksud feature set 4 0` 关闭冲突功能；纯官方无此 feature 的版本会自动忽略。
-4. **多 GKI KMI 自动匹配**：安装及开机脚本根据 `uname -r` 自动选择 `ko/<kmi>.ko`（支持 `android12-5.10`、`android13-5.10`、`android13-5.15`、`android14-5.15`、`android14-6.1`、`android15-6.6`、`android16-6.12`、`android17-6.18-kg5`、`android17-6.18-kg6`），单版本包则自动回退 `selinux_filter.ko`。
+   - `sel_open_handle_status`（`kretprobe`）：完全放行原生 `sel_open_handle_status`（保留原生 `status_lock`、`wchan` 与全部原生 `read`/`mmap` ABI 校验），仅在返回给 App 时将 `filp->private_data` 指向预分配的只读初始状态页（`version=1, sequence=4, enforcing=1, policyload=1, deny_unknown=1`），完全不动内核全局状态、对 root 与系统守护进程零影响。
+3. **自动解除冲突**：针对内置 PR#4094 `selinux_hide` 的衍生版（如 FinaSU），启动与 Action 加载前自动执行 `/data/adb/ksud feature set 4 0` 关闭冲突特性；纯官方版本自动忽略。
+4. **多 GKI KMI 自动匹配**：按 `uname -r` 自动匹配 `ko/<kmi>.ko`（支持 `android12-5.10` 至 `android17-6.18-kg6` 共 9 个 KMI），优先使用 `ksud insmod` 自动适配小版本 `vermagic`。
 
 ## 全系列 GKI 一键云编译（GitHub Actions）
 
@@ -28,12 +30,15 @@
 ## 本地单版本编译
 
 - 标准 GKI 内核目录编译：`make -C src KDIR=<kernel_build_dir> CC=clang`
+- 静态差异工具编译：`clang --target=aarch64-linux-gnu -fuse-ld=lld -nostdlib -static -Os -ffreestanding -fno-builtin -fno-stack-protector tools/sepolicy_diff.c -o module/bin/sepolicy-diff`
 - Android 17 GKI `6.18.21`（KG5）零头文件快速编译：`./build_gki618.sh`
 
 ## 安装与使用
 
-- **安装**：在 KernelSU / FinaSU 管理器中直接刷入模块 ZIP，重启生效，或点击模块卡片 **Action** 即时热加载。
-- **热开关**：点击 **Action** 在「热卸载 / 热加载」间切换，模块描述栏实时同步运行状态与匹配的 KMI。
+- **安装**：在 KernelSU / FinaSU 管理器中直接刷入 `ksu-selinux-filter-v2.0.0-universal.zip`，重启生效，或点击模块卡片 **Action** 即时热加载并同步策略差异。
+- **热开关**：点击 **Action** 在「热卸载 / 热加载并同步」间切换，模块描述栏实时显示匹配的 KMI 及生效的动态规则数量（`types=N edges=M`）。
+- **查看当前动态规则（root）**：`cat /sys/module/selinux_filter/parameters/rules`
+- **手动在线重同步规则（root）**：`/data/adb/modules/ksu_selinux_filter/bin/sepolicy-diff --apply /sys/module/selinux_filter/parameters/rules`
 - **卸载**：在管理器点击卸载，`uninstall.sh` 自动执行 `rmmod selinux_filter` 清理钩子。
 
 ## 致谢与协议

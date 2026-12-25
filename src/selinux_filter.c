@@ -1,5 +1,5 @@
 /*
- * selinux_filter.c - Lock-free native-passthrough SELinux context/access/status filter
+ * selinux_filter.c - Lock-free native-passthrough SELinux filter with dynamic policy-diff engine
  * Author: wqhlgr
  *
  * Targets official KernelSU (LKM / GKI) and derivatives (e.g. FinaSU) on arm64.
@@ -7,27 +7,32 @@
  * root and system daemons (servicemanager, system_server, init, etc.) are 100%
  * untouched and kernel-global SELinux state is never modified.
  *
+ * Dynamic Policy-Diff Engine (v2.0.0):
+ *   Userspace helper `sepolicy-diff` diffs the read-only stock precompiled_sepolicy
+ *   against /sys/fs/selinux/policy at boot (and service stage) and feeds exact
+ *   per-device rules into /sys/module/selinux_filter/parameters/rules (0600, root-only):
+ *     CLEAR
+ *     T:<added_type_name>
+ *     E:<stock_stype>,<stock_ttype>,<tclass_dec>,<added_perm_mask_hex>
+ *     COMMIT
+ *   Rules are double-buffered and published atomically via WRITE_ONCE/smp_wmb so
+ *   all 10 kprobe/kretprobe hot paths remain 100% lock-free and wait-free.
+ *
  * Probes registered (10 total):
- *   1-5. sel_write_{context,create,relabel,user,member} (kprobe):
- *        in-place equal-length substitution of root/module SELinux types.
- *   6.   sel_write_access (kretprobe):
- *        entry sanitizes custom types; return masks known stock-to-stock dirty
- *        sepolicy bits and normalizes app-visible avd.seqno to 1.
- *   7.   selinux_setprocattr (kprobe):
- *        sanitizes /proc/self/attr/{current,exec,fscreate,sockcreate,keycreate}.
- *   8.   selinux_inode_setxattr (kprobe):
- *        sanitizes "security.selinux" xattr writes (version-aware arg regs).
- *   9.   selinux_setselfattr (kprobe, Linux 6.8+):
- *        sanitizes lsm_set_self_attr syscall payloads.
- *  10.   sel_open_handle_status (kretprobe):
- *        runs stock sel_open_handle_status untouched (real status_lock & wchan),
- *        then swaps filp->private_data to a pre-allocated read-only status page
- *        (version=1, sequence=4, enforcing=1, policyload=1, deny_unknown=1)
- *        for app UIDs only; stock read/mmap ABI handlers remain 100% untouched.
+ *   1-5. sel_write_{context,create,relabel,user,member} (kprobe)
+ *   6.   sel_write_access (kretprobe: custom-type sanitization + exact stock-to-stock
+ *        dirty-bit masking + app-visible avd.seqno normalization to 1)
+ *   7.   selinux_setprocattr (/proc/self/attr/{current,exec,fscreate,sockcreate,keycreate})
+ *   8.   selinux_inode_setxattr ("security.selinux" xattr, 5.10 & 5.15+ arg-aware)
+ *   9.   selinux_setselfattr (lsm_set_self_attr syscall, Linux 6.8+)
+ *  10.   sel_open_handle_status (kretprobe: preserves stock status_lock, wchan & mmap ABI,
+ *        swaps filp->private_data to a pre-allocated read-only initial status page
+ *        version=1, sequence=4, enforcing=1, policyload=1, deny_unknown=1 for app UIDs)
  */
 
 #ifdef __KERNEL_STD_BUILD__
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/kernel.h>
 #include <linux/version.h>
 #include <linux/kprobes.h>
@@ -37,6 +42,9 @@
 #include <linux/fs.h>
 #include <linux/mm.h>
 #include <linux/gfp.h>
+#include <linux/mutex.h>
+#include <linux/compiler.h>
+#include <asm/barrier.h>
 #define SF_STATIC static
 #else
 /* Standalone ABI-matched definitions for Android 17 GKI 6.18.21 arm64 */
@@ -45,6 +53,9 @@ typedef unsigned short     u16;
 typedef unsigned int       u32;
 typedef unsigned long long u64;
 typedef unsigned long      size_t;
+
+#define READ_ONCE(x)  (*(const volatile __typeof__(x) *)&(x))
+#define WRITE_ONCE(x, v) (*(volatile __typeof__(x) *)&(x) = (v))
 
 struct pt_regs {
     u64 regs[31];
@@ -115,6 +126,36 @@ static inline u32 get_current_uid_val(void)
 #define SF_STATIC
 #endif
 
+/* Dynamic lock-free double-buffered rule tables */
+#define SF_MAX_TYPES 128U
+#define SF_MAX_EDGES 128U
+#define SF_NAME_MAX  64U
+
+struct sf_type_rule {
+    char tok[SF_NAME_MAX];
+    char rep[SF_NAME_MAX];
+    u8   len;
+};
+
+struct sf_edge_rule {
+    char stype[SF_NAME_MAX];
+    char ttype[SF_NAME_MAX];
+    u8   slen;
+    u8   tlen;
+    u16  tclass;
+    u32  clear_mask;
+};
+
+struct sf_rule_table {
+    u32 type_cnt;
+    u32 edge_cnt;
+    struct sf_type_rule types[SF_MAX_TYPES];
+    struct sf_edge_rule edges[SF_MAX_EDGES];
+};
+
+static struct sf_rule_table sf_tables[2];
+static int sf_active_idx = 0;
+
 struct sf_selinux_status {
     u32 version;
     u32 sequence;
@@ -141,6 +182,12 @@ static inline int is_token_delim(char c)
     return (c == ':' || c == '\0' || c == ' ' || c == '\t' || c == '\n' || c == '\r');
 }
 
+static inline int is_valid_type_char(char c)
+{
+    return ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-');
+}
+
 static inline int streq_sec_selinux(const char *s)
 {
     static const char target[] = "security.selinux";
@@ -153,6 +200,139 @@ static inline int streq_sec_selinux(const char *s)
             return 0;
     }
     return 1;
+}
+
+static int sf_streq_n(const char *a, size_t alen, const char *b, size_t blen)
+{
+    size_t i;
+    if (alen != blen)
+        return 0;
+    for (i = 0; i < alen; i++) {
+        if (a[i] != b[i])
+            return 0;
+    }
+    return 1;
+}
+
+static void make_nonexistent_rep(const char *tok, size_t len, char *rep)
+{
+    static const char pfx[] = "zqx";
+    size_t i;
+
+    for (i = 0; i < len; i++) {
+        if (i < 3)
+            rep[i] = pfx[i];
+        else
+            rep[i] = (char)('a' + (((unsigned char)tok[i] + i * 7U) % 26U));
+    }
+    if (len >= 2 && rep[len - 1] == tok[len - 1])
+        rep[len - 1] = (tok[len - 1] == 'q') ? 'x' : 'q';
+    rep[len] = '\0';
+}
+
+static void sf_table_add_type(struct sf_rule_table *tbl, const char *name, size_t len)
+{
+    u32 i;
+    size_t j;
+    struct sf_type_rule *slot;
+
+    if (len < 2 || len >= SF_NAME_MAX || tbl->type_cnt >= SF_MAX_TYPES)
+        return;
+    for (j = 0; j < len; j++) {
+        if (!is_valid_type_char(name[j]))
+            return;
+    }
+    for (i = 0; i < tbl->type_cnt; i++) {
+        if (sf_streq_n(tbl->types[i].tok, tbl->types[i].len, name, len))
+            return;
+    }
+
+    slot = &tbl->types[tbl->type_cnt++];
+    for (j = 0; j < len; j++)
+        slot->tok[j] = name[j];
+    slot->tok[len] = '\0';
+    slot->len = (u8)len;
+    make_nonexistent_rep(slot->tok, len, slot->rep);
+}
+
+static void sf_table_add_edge(struct sf_rule_table *tbl,
+                              const char *stype, size_t slen,
+                              const char *ttype, size_t tlen,
+                              u16 tclass, u32 clear_mask)
+{
+    u32 i;
+    size_t j;
+    struct sf_edge_rule *slot;
+
+    if (!clear_mask || !tclass || slen < 2 || slen >= SF_NAME_MAX ||
+        tlen < 2 || tlen >= SF_NAME_MAX)
+        return;
+    for (j = 0; j < slen; j++) {
+        if (!is_valid_type_char(stype[j]))
+            return;
+    }
+    for (j = 0; j < tlen; j++) {
+        if (!is_valid_type_char(ttype[j]))
+            return;
+    }
+    /* Deduplicate & merge permission bits if edge already exists */
+    for (i = 0; i < tbl->edge_cnt; i++) {
+        if (tbl->edges[i].tclass == tclass &&
+            sf_streq_n(tbl->edges[i].stype, tbl->edges[i].slen, stype, slen) &&
+            sf_streq_n(tbl->edges[i].ttype, tbl->edges[i].tlen, ttype, tlen)) {
+            tbl->edges[i].clear_mask |= clear_mask;
+            return;
+        }
+    }
+    if (tbl->edge_cnt >= SF_MAX_EDGES)
+        return;
+
+    slot = &tbl->edges[tbl->edge_cnt++];
+    for (j = 0; j < slen; j++)
+        slot->stype[j] = stype[j];
+    slot->stype[slen] = '\0';
+    slot->slen = (u8)slen;
+    for (j = 0; j < tlen; j++)
+        slot->ttype[j] = ttype[j];
+    slot->ttype[tlen] = '\0';
+    slot->tlen = (u8)tlen;
+    slot->tclass = tclass;
+    slot->clear_mask = clear_mask;
+}
+
+static void sf_seed_baseline_types(struct sf_rule_table *tbl)
+{
+    sf_table_add_type(tbl, "ksu_file",    8);
+    sf_table_add_type(tbl, "ksu",         3);
+    sf_table_add_type(tbl, "magisk_file", 11);
+    sf_table_add_type(tbl, "magisk",      6);
+    sf_table_add_type(tbl, "apatch_file", 11);
+    sf_table_add_type(tbl, "apatch",      6);
+    sf_table_add_type(tbl, "su_file",     7);
+    sf_table_add_type(tbl, "su",          2);
+}
+
+static void sf_seed_boot_defaults(struct sf_rule_table *tbl)
+{
+    tbl->type_cnt = 0;
+    tbl->edge_cnt = 0;
+    sf_seed_baseline_types(tbl);
+    /* Fallback common module types & dirty edges before userspace sepolicy-diff applies exact diff */
+    sf_table_add_type(tbl, "unshare_lock_file", 17);
+    sf_table_add_type(tbl, "yukizygisk_file",   15);
+    sf_table_add_type(tbl, "lsposed_file",      12);
+    sf_table_add_type(tbl, "droidspacesd",      12);
+    sf_table_add_type(tbl, "zygisk_file",       11);
+    sf_table_add_type(tbl, "xposed_file",       11);
+    sf_table_add_type(tbl, "xposed_data",       11);
+    sf_table_add_type(tbl, "msd_daemon",        10);
+    sf_table_add_type(tbl, "msd_app",            7);
+    sf_table_add_type(tbl, "adbroot",            7);
+    sf_table_add_type(tbl, "kp",                 2);
+    sf_table_add_edge(tbl, "system_server", 13, "system_server", 13, 2U, 0x02000000U);
+    sf_table_add_edge(tbl, "system_server", 13, "apk_data_file", 13, 6U, 0x00004000U);
+    sf_table_add_edge(tbl, "zygote",         6, "adb_data_file", 13, 8U, 0x10000000U);
+    sf_table_add_edge(tbl, "zygote",         6, "system_lib_file", 15, 6U, 0x00080000U);
 }
 
 /* Match ":<tok>" followed by a SELinux context/field delimiter and rewrite in-place */
@@ -184,7 +364,9 @@ static int sanitize_token(char *buf, size_t len, const char *tok, const char *re
 
 static int sanitize_selinux_buf(char *buf, size_t size)
 {
+    const struct sf_rule_table *tbl;
     size_t len;
+    u32 idx, i;
     int changed = 0;
 
     if (!buf || size == 0)
@@ -197,25 +379,17 @@ static int sanitize_selinux_buf(char *buf, size_t size)
     if (len < 4)
         return 0;
 
-    changed |= sanitize_token(buf, len, "unshare_lock_file", "zqxunsh_lock_file", 17);
-    changed |= sanitize_token(buf, len, "yukizygisk_file",   "zqxyukizyg_file",   15);
-    changed |= sanitize_token(buf, len, "lsposed_file",      "zqxlsp_filex",      12);
-    changed |= sanitize_token(buf, len, "droidspacesd",      "zqxdroidspcd",      12);
-    changed |= sanitize_token(buf, len, "magisk_file",       "zqxmgs_file",       11);
-    changed |= sanitize_token(buf, len, "apatch_file",       "zqxapc_file",       11);
-    changed |= sanitize_token(buf, len, "zygisk_file",       "zqxzyg_file",       11);
-    changed |= sanitize_token(buf, len, "xposed_file",       "zqxxps_file",       11);
-    changed |= sanitize_token(buf, len, "xposed_data",       "zqxxps_data",       11);
-    changed |= sanitize_token(buf, len, "msd_daemon",        "zqx_daemon",        10);
-    changed |= sanitize_token(buf, len, "ksu_file",          "zqx_file",           8);
-    changed |= sanitize_token(buf, len, "su_file",           "zq_file",            7);
-    changed |= sanitize_token(buf, len, "msd_app",           "zqx_app",            7);
-    changed |= sanitize_token(buf, len, "adbroot",           "zqxroot",            7);
-    changed |= sanitize_token(buf, len, "magisk",            "zqxmgs",             6);
-    changed |= sanitize_token(buf, len, "apatch",            "zqxapc",             6);
-    changed |= sanitize_token(buf, len, "ksu",               "zqx",                3);
-    changed |= sanitize_token(buf, len, "su",                "zq",                 2);
-    changed |= sanitize_token(buf, len, "kp",                "zq",                 2);
+    idx = (u32)(READ_ONCE(sf_active_idx) & 1);
+#ifdef __KERNEL_STD_BUILD__
+    smp_rmb();
+#else
+    __asm__ volatile("dmb ishld" ::: "memory");
+#endif
+    tbl = &sf_tables[idx];
+
+    for (i = 0; i < tbl->type_cnt; i++) {
+        changed |= sanitize_token(buf, len, tbl->types[i].tok, tbl->types[i].rep, tbl->types[i].len);
+    }
     return changed;
 }
 
@@ -242,11 +416,12 @@ static int ctx_has_type(const char *s, size_t slen, const char *type, size_t tle
 
 static u32 match_dirty_access_mask(const char *buf, size_t size)
 {
+    const struct sf_rule_table *tbl;
     size_t len, p = 0;
     const char *t1, *t2, *t3;
     size_t l1, l2, l3;
     u32 tclass = 0;
-    size_t i;
+    u32 idx, i, mask = 0;
 
     if (!buf || size < 10)
         return 0;
@@ -282,26 +457,24 @@ static u32 match_dirty_access_mask(const char *buf, size_t size)
     for (i = 0; i < l3; i++)
         tclass = tclass * 10U + (u32)(t3[i] - '0');
 
-    if (tclass == 2U) {
-        if (ctx_has_type(t1, l1, "system_server", 13) &&
-            ctx_has_type(t2, l2, "system_server", 13))
-            return 0x02000000U; /* process:execmem */
-        if (ctx_has_type(t1, l1, "zygote", 6) &&
-            ctx_has_type(t2, l2, "zygote", 6))
-            return 0x02000000U; /* process:execmem */
-    } else if (tclass == 6U) {
-        if (ctx_has_type(t1, l1, "system_server", 13) &&
-            ctx_has_type(t2, l2, "apk_data_file", 13))
-            return 0x00004000U; /* file:execute */
-        if (ctx_has_type(t1, l1, "zygote", 6) &&
-            ctx_has_type(t2, l2, "system_lib_file", 15))
-            return 0x00080000U; /* file:execmod */
-    } else if (tclass == 8U) {
-        if (ctx_has_type(t1, l1, "zygote", 6) &&
-            ctx_has_type(t2, l2, "adb_data_file", 13))
-            return 0x10000000U; /* dir:search */
+    idx = (u32)(READ_ONCE(sf_active_idx) & 1);
+#ifdef __KERNEL_STD_BUILD__
+    smp_rmb();
+#else
+    __asm__ volatile("dmb ishld" ::: "memory");
+#endif
+    tbl = &sf_tables[idx];
+
+    for (i = 0; i < tbl->edge_cnt; i++) {
+        const struct sf_edge_rule *e = &tbl->edges[i];
+        if ((u32)e->tclass != tclass)
+            continue;
+        if (ctx_has_type(t1, l1, e->stype, e->slen) &&
+            ctx_has_type(t2, l2, e->ttype, e->tlen)) {
+            mask |= e->clear_mask;
+        }
     }
-    return 0;
+    return mask;
 }
 
 struct sf_access_ctx {
@@ -387,7 +560,7 @@ SF_STATIC int sel_access_ret_impl(struct kretprobe_instance *ri, struct pt_regs 
     if (!buf)
         return 0;
 
-    /* 1. Mask dirty permission bit if this was one of the 5 stock-to-stock edges */
+    /* 1. Mask dirty permission bits if matched by dynamic edge table */
     if (ctx->clear_mask) {
         size_t hex_end = 0;
         u32 allowed = 0;
@@ -465,7 +638,7 @@ SF_STATIC int sel_status_open_entry_impl(struct kretprobe_instance *ri, struct p
     struct sf_status_open_ctx *ctx;
 
     if (!ri || !regs || !sf_status_page || !is_app_uid())
-        return 1; /* skip ret_handler for root/system daemons */
+        return 1;
 
     ctx = (struct sf_status_open_ctx *)ri->data;
     ctx->filp = (struct file *)regs->regs[1];
@@ -488,9 +661,6 @@ SF_STATIC int sel_status_open_ret_impl(struct kretprobe_instance *ri, struct pt_
 #ifdef __KERNEL_STD_BUILD__
     ctx->filp->private_data = sf_status_page;
 #else
-    /* Verified on GKI 6.18.21 arm64 from ref_ksu.ko (my_sel_open_handle_status):
-     *   offsetof(struct file, private_data) == 0x18
-     */
     *(struct page **)((u8 *)ctx->filp + 0x18) = sf_status_page;
 #endif
     return 0;
@@ -639,7 +809,6 @@ static void sf_init_status_page(void)
         return;
     st = (struct sf_selinux_status *)page_address(sf_status_page);
 #else
-    /* GFP_KERNEL | __GFP_ZERO = 0xdc0 on Android 17 GKI 6.18.21 (verified from ref_ksu.ko) */
     sf_status_page = __alloc_pages_noprof(0xdc0U, 0U, 0, (void *)0);
     if (!sf_status_page)
         return;
@@ -670,17 +839,174 @@ static void sf_unregister_all(void)
             sf_probes[i - 1].registered = 0;
         }
     }
-    /* Intentionally keep the single 4KB sf_status_page pinned across rmmod
-     * so any app holding an open/mmap'd /sys/fs/selinux/status never UAFs. */
 }
 
 #ifdef __KERNEL_STD_BUILD__
+/* Writer-side mutex for /sys/module/selinux_filter/parameters/rules (never taken on hot path) */
+static DEFINE_MUTEX(sf_cfg_lock);
+static int sf_staging_ready = 0;
+
+static void sf_parse_edge_line(struct sf_rule_table *tbl, const char *s, size_t len)
+{
+    const char *p = s;
+    const char *end = s + len;
+    const char *f1, *f2, *f3, *f4;
+    size_t l1, l2, l3, l4, i;
+    u32 tclass = 0, mask = 0;
+
+    f1 = p;
+    while (p < end && *p != ',') p++;
+    l1 = (size_t)(p - f1);
+    if (p >= end) return;
+    p++;
+
+    f2 = p;
+    while (p < end && *p != ',') p++;
+    l2 = (size_t)(p - f2);
+    if (p >= end) return;
+    p++;
+
+    f3 = p;
+    while (p < end && *p != ',') p++;
+    l3 = (size_t)(p - f3);
+    if (p >= end) return;
+    p++;
+
+    f4 = p;
+    l4 = (size_t)(end - f4);
+    if (l1 < 2 || l2 < 2 || l3 == 0 || l3 > 4 || l4 == 0 || l4 > 8)
+        return;
+
+    for (i = 0; i < l3; i++) {
+        if (f3[i] < '0' || f3[i] > '9') return;
+        tclass = tclass * 10U + (u32)(f3[i] - '0');
+    }
+    for (i = 0; i < l4; i++) {
+        char c = f4[i];
+        u32 d;
+        if (c >= '0' && c <= '9') d = (u32)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (u32)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (u32)(c - 'A' + 10);
+        else return;
+        mask = (mask << 4) | d;
+    }
+
+    if (tclass > 0 && tclass <= 0xffffU && mask != 0)
+        sf_table_add_edge(tbl, f1, l1, f2, l2, (u16)tclass, mask);
+}
+
+static int sf_rules_set(const char *val, const struct kernel_param *kp)
+{
+    const char *p = val;
+    int staging_idx;
+    struct sf_rule_table *stg;
+
+    (void)kp;
+    if (!val)
+        return -EINVAL;
+
+    mutex_lock(&sf_cfg_lock);
+    staging_idx = 1 - (READ_ONCE(sf_active_idx) & 1);
+    stg = &sf_tables[staging_idx];
+
+    while (*p) {
+        const char *line_start;
+        size_t line_len;
+
+        while (*p == '\r' || *p == '\n' || *p == ' ' || *p == '\t')
+            p++;
+        if (!*p)
+            break;
+
+        line_start = p;
+        while (*p && *p != '\r' && *p != '\n')
+            p++;
+        line_len = (size_t)(p - line_start);
+        while (line_len > 0 && (line_start[line_len - 1] == ' ' || line_start[line_len - 1] == '\t'))
+            line_len--;
+
+        if (sf_streq_n(line_start, line_len, "CLEAR", 5)) {
+            stg->type_cnt = 0;
+            stg->edge_cnt = 0;
+            sf_seed_baseline_types(stg);
+            sf_staging_ready = 1;
+        } else if (sf_streq_n(line_start, line_len, "CLEAR_ALL", 9)) {
+            stg->type_cnt = 0;
+            stg->edge_cnt = 0;
+            sf_staging_ready = 1;
+        } else if (sf_streq_n(line_start, line_len, "COMMIT", 6)) {
+            if (sf_staging_ready) {
+                smp_wmb();
+                WRITE_ONCE(sf_active_idx, staging_idx);
+                sf_staging_ready = 0;
+                pr_info("selinux_filter: committed dynamic rules (types=%u, edges=%u)\n",
+                        stg->type_cnt, stg->edge_cnt);
+                /* Prepare next inactive staging slot index for subsequent commands */
+                staging_idx = 1 - staging_idx;
+                stg = &sf_tables[staging_idx];
+            }
+        } else if (line_len > 2 && line_start[0] == 'T' && line_start[1] == ':') {
+            if (!sf_staging_ready) {
+                /* Start from current active table if CLEAR was not sent */
+                *stg = sf_tables[READ_ONCE(sf_active_idx) & 1];
+                sf_staging_ready = 1;
+            }
+            sf_table_add_type(stg, line_start + 2, line_len - 2);
+        } else if (line_len > 2 && line_start[0] == 'E' && line_start[1] == ':') {
+            if (!sf_staging_ready) {
+                *stg = sf_tables[READ_ONCE(sf_active_idx) & 1];
+                sf_staging_ready = 1;
+            }
+            sf_parse_edge_line(stg, line_start + 2, line_len - 2);
+        }
+    }
+
+    mutex_unlock(&sf_cfg_lock);
+    return 0;
+}
+
+static int sf_rules_get(char *buffer, const struct kernel_param *kp)
+{
+    const struct sf_rule_table *tbl;
+    int len = 0;
+    u32 idx, i;
+
+    (void)kp;
+    idx = (u32)(READ_ONCE(sf_active_idx) & 1);
+    smp_rmb();
+    tbl = &sf_tables[idx];
+
+    len += scnprintf(buffer + len, PAGE_SIZE - len, "types=%u edges=%u\n",
+                     tbl->type_cnt, tbl->edge_cnt);
+    for (i = 0; i < tbl->type_cnt && len < (int)PAGE_SIZE - 80; i++) {
+        len += scnprintf(buffer + len, PAGE_SIZE - len, "T:%s->%s\n",
+                         tbl->types[i].tok, tbl->types[i].rep);
+    }
+    for (i = 0; i < tbl->edge_cnt && len < (int)PAGE_SIZE - 160; i++) {
+        len += scnprintf(buffer + len, PAGE_SIZE - len, "E:%s,%s,%u,%x\n",
+                         tbl->edges[i].stype, tbl->edges[i].ttype,
+                         (unsigned int)tbl->edges[i].tclass,
+                         tbl->edges[i].clear_mask);
+    }
+    return len;
+}
+
+static const struct kernel_param_ops sf_rules_ops = {
+    .set = sf_rules_set,
+    .get = sf_rules_get,
+};
+
+module_param_cb(rules, &sf_rules_ops, NULL, 0600);
+MODULE_PARM_DESC(rules, "Dynamic SELinux filter rule table (CLEAR / T:<type> / E:<s,t,cls,mask> / COMMIT)");
+
 static int __init selinux_filter_init(void)
 {
     size_t i;
     int ret;
     int active = 0;
 
+    sf_seed_boot_defaults(&sf_tables[0]);
+    WRITE_ONCE(sf_active_idx, 0);
     sf_init_status_page();
 
     for (i = 0; i < SF_PROBE_COUNT; i++) {
@@ -720,7 +1046,7 @@ static int __init selinux_filter_init(void)
         }
     }
 
-    pr_info("selinux_filter: active (%d/%zu probes, lock-free native passthrough)\n",
+    pr_info("selinux_filter: active (%d/%zu probes, dynamic policy-diff engine ready)\n",
             active, SF_PROBE_COUNT + 2);
     return 0;
 }
@@ -735,7 +1061,7 @@ module_init(selinux_filter_init);
 module_exit(selinux_filter_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("wqhlgr");
-MODULE_DESCRIPTION("Lock-free native-passthrough SELinux context/access/procattr/xattr/status filter for KernelSU");
+MODULE_DESCRIPTION("Lock-free native-passthrough SELinux dynamic policy-diff filter for KernelSU");
 #else
 
 __attribute__((section(".init.text"), used))
@@ -745,6 +1071,8 @@ int selinux_filter_init_impl(void)
     int ret;
     int active = 0;
 
+    sf_seed_boot_defaults(&sf_tables[0]);
+    WRITE_ONCE(sf_active_idx, 0);
     sf_init_status_page();
 
     for (i = 0; i < SF_PROBE_COUNT; i++) {
@@ -796,12 +1124,6 @@ void selinux_filter_exit_impl(void)
     _printk("\001" "6selinux_filter: unloaded\n");
 }
 
-/* Assembly wrappers with exact verified KCFI type hashes + BTI/PAC for GKI 6.18.21:
- *   kprobe_pre_handler_t KCFI = 0xc073bc77
- *   kretprobe_handler_t  KCFI = 0xf4cf8cc7
- *   init_module          KCFI = 0x6fbb3035
- *   cleanup_module       KCFI = 0xe5c47d60
- */
 __asm__(
     ".section .text,\"ax\",@progbits\n"
     ".balign 4\n"
@@ -917,7 +1239,7 @@ __attribute__((section(".modinfo"), used, aligned(1)))
 static const char ____modinfo[] =
     "license=GPL\0"
     "author=wqhlgr\0"
-    "description=Lock-free native-passthrough SELinux context/access/procattr/xattr/status filter for KernelSU\0"
+    "description=Lock-free native-passthrough SELinux dynamic policy-diff filter for KernelSU\0"
     "name=selinux_filter\0"
     "depends=\0"
     "vermagic=6.18.21-android17-5-o-maybe-dirty-4k SMP preempt mod_unload modversions aarch64\0";

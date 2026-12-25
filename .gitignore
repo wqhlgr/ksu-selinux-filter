@@ -10,4 +10,6 @@
 .tmp_versions/
 out/
 dist_ko/
+dist_bin/
 module/ko/
+module/bin/
